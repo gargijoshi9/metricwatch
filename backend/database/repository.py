@@ -10,6 +10,7 @@ from database.models import (
     Dataset,
     MetricValue,
     Anomaly,
+    Incident,
     DataQualityIssue,
     DatasetStatus,
     Severity,
@@ -17,6 +18,8 @@ from database.models import (
     DetectionMethod,
     IssueType,
     Resolution,
+    Report,
+    ReportStatus,
 )
 
 
@@ -772,6 +775,68 @@ def get_metric_values(
         ) from err
 
 
+def create_incident_report(
+    db: Session,
+    incident_id: int,
+) -> Report:
+    """Create a pending report for an incident."""
+    report = Report(
+        incident_id=incident_id,
+        status=ReportStatus.pending,
+    )
+
+    try:
+        db.add(report)
+        db.commit()
+        db.refresh(report)
+        return report
+    except Exception as err:
+        db.rollback()
+        raise PersistenceError(
+            f"Failed to create report for incident {incident_id}: {err}"
+        ) from err
+
+
+def update_incident_report(
+    db: Session,
+    report_id: int,
+    analysis: dict[str, Any] | None = None,
+    model_name: str | None = None,
+    error_message: str | None = None,
+) -> Report:
+    """Save Gemini analysis or mark a report as failed."""
+    report = db.query(Report).filter(
+        Report.id == report_id
+    ).first()
+
+    if report is None:
+        raise PersistenceError(
+            f"Report with ID {report_id} was not found."
+        )
+
+    if analysis is not None:
+        report.incident_title = analysis["incident_title"]
+        report.executive_summary = analysis["executive_summary"]
+        report.key_findings = analysis["key_findings"]
+        report.possible_explanations = analysis["possible_explanations"]
+        report.recommendations_json = analysis["recommendations"]
+        report.model_name = model_name
+        report.status = ReportStatus.generated
+    else:
+        report.status = ReportStatus.failed
+        report.summary = error_message
+
+    try:
+        db.commit()
+        db.refresh(report)
+        return report
+    except Exception as err:
+        db.rollback()
+        raise PersistenceError(
+            f"Failed to update report {report_id}: {err}"
+        ) from err
+
+
 # ============================================================================
 # High-Level Transactional Pipeline Coordinator
 # ============================================================================
@@ -786,6 +851,7 @@ def save_pipeline_run(
     profile: dict[str, Any] | None = None,
     quality_issues: list[dict[str, Any]] | None = None,
     anomalies: list[dict[str, Any]] | None = None,
+    incidents: list[dict[str, Any]] | None = None,
     save_metrics: bool = False,
     metric_values: list[dict[str, Any]] | pd.DataFrame | None = None,
     error_message: str | None = None,
@@ -826,14 +892,112 @@ def save_pipeline_run(
             )
 
         # 4. Persist detected anomalies if supplied
+        saved_anomalies: list[Anomaly] = []
+
         if anomalies:
-            save_anomalies(
+            saved_anomalies = save_anomalies(
                 db=db,
                 dataset_id=dataset.id,
                 anomalies=anomalies,
                 commit=False,
             )
 
+        # 5. Persist incidents and link their anomalies
+        if incidents is not None:
+            # Build a lookup using metric name and date.
+            anomaly_lookup = {
+                (item.metric_name, item.record_date): item
+                for item in saved_anomalies
+            }
+
+            assigned_anomalies = set()
+
+            for incident_data in incidents:
+                child_anomalies = incident_data.get("anomalies")
+
+                if not isinstance(child_anomalies, list) or not child_anomalies:
+                    raise EntityValidationError(
+                        "Each incident must contain a non-empty anomalies list."
+                    )
+
+                # Validate the incident's metadata.
+                affected_metrics = incident_data.get("affected_metrics")
+                if (
+                    not isinstance(affected_metrics, list)
+                    or not affected_metrics
+                    or not all(
+                        isinstance(metric, str) and metric.strip()
+                        for metric in affected_metrics
+                    )
+                ):
+                    raise EntityValidationError(
+                        "Incident requires a non-empty affected_metrics list."
+                    )
+
+                overall_direction = incident_data.get("overall_direction")
+                if overall_direction not in {"decline", "increase", "mixed"}:
+                    raise EntityValidationError(
+                        f"Invalid incident direction: {overall_direction}"
+                    )
+
+                max_severity = _parse_enum(
+                    Severity,
+                    incident_data.get("max_severity"),
+                    default=None,
+                )
+                if max_severity is None:
+                    raise EntityValidationError(
+                        "Incident requires a valid max_severity."
+                    )
+
+                anomaly_count = incident_data.get("anomaly_count")
+                if anomaly_count != len(child_anomalies):
+                    raise EntityValidationError(
+                        "Incident anomaly_count does not match its anomalies list."
+                    )
+
+                incident = Incident(
+                    dataset_id=dataset.id,
+                    start_date=_parse_date(incident_data.get("start_date")),
+                    end_date=_parse_date(incident_data.get("end_date")),
+                    anomaly_count=anomaly_count,
+                    affected_metrics=sorted(set(affected_metrics)),
+                    max_severity=max_severity,
+                    overall_direction=overall_direction,
+                )
+
+                db.add(incident)
+                db.flush()  # Generate the database incident ID.
+
+                # Link the already-persisted anomalies to this incident.
+                for anomaly_data in child_anomalies:
+                    key = (
+                        anomaly_data.get("metric_name"),
+                        _parse_date(anomaly_data.get("record_date")),
+                    )
+
+                    anomaly_entity = anomaly_lookup.get(key)
+
+                    if anomaly_entity is None:
+                        raise EntityValidationError(
+                            f"Incident references an anomaly that was not saved: {key}"
+                        )
+
+                    if key in assigned_anomalies:
+                        raise EntityValidationError(
+                            f"Anomaly belongs to more than one incident: {key}"
+                        )
+
+                    anomaly_entity.incident_id = incident.id
+                    assigned_anomalies.add(key)
+
+            # Every saved anomaly must belong to exactly one incident.
+            if assigned_anomalies != set(anomaly_lookup.keys()):
+                raise EntityValidationError(
+                    "Some saved anomalies were not assigned to an incident."
+                )
+
+    
         # 5. Optionally persist metric rows if explicitly requested
         if save_metrics and metric_values is not None:
             save_metric_values(

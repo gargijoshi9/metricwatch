@@ -116,11 +116,24 @@ class DatasetListResponse(BaseModel):
     skip: int
     limit: int
 
+class IncidentReportResponse(BaseModel):
+    incident_id: int
+    report_id: int | None = None
+    status: str
+    incident_title: str | None = None
+    executive_summary: str | None = None
+    key_findings: list[str] = []
+    possible_explanations: list[str] = []
+    recommendations: list[str] = []
+    model_name: str | None = None
+
 
 class DatasetUploadResponse(BaseModel):
     dataset: DatasetResponse
     quality_issue_count: int
     anomaly_count: int
+    incident_count: int
+    reports: list[IncidentReportResponse] = []
     message: str
 
 

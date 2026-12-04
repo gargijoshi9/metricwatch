@@ -5,6 +5,11 @@ import tempfile
 from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from analysis.context_builder import build_incident_context
+from analysis.llm_service import analyze_incident, MODEL_NAME
+from database.models import Incident
 
 logger = logging.getLogger("metricwatch.api.datasets")
 
@@ -35,11 +40,18 @@ from database.repository import (
     list_data_quality_issues_paginated,
     list_all_anomalies,
     save_pipeline_run,
+    create_incident_report,
+    update_incident_report,
 )
+from analysis.incident_grouper import group_incidents
+
 from ingestion.loader import load_file, LoadError
 from ingestion.profiler import profile_dataframe
 from ingestion.cleaner import clean, CleaningError, DATE_COLUMN_ALIASES
-from detection.anomaly_detector import detect_anomalies
+from detection.anomaly_detector import (
+    detect_anomalies,
+    detect_sustained_drops,
+)
 
 router = APIRouter(prefix="/datasets", tags=["Datasets"])
 
@@ -250,20 +262,58 @@ async def upload_dataset(
 
         for metric in resolved_metric_cols:
             norm_metric = str(metric).strip().lower().replace(" ", "_")
-            if (
-                norm_metric in cleaned_df.columns
-                and norm_metric != norm_date_col
-            ):
-                try:
-                    detected = detect_anomalies(
+
+            if norm_metric not in cleaned_df.columns or norm_metric == norm_date_col:
+                continue
+
+            try:
+                # Detector 1: Rolling z-score
+                all_anomalies.extend(
+                    detect_anomalies(
                         df=cleaned_df,
                         metric_column=norm_metric,
                         date_column=norm_date_col,
                     )
-                    all_anomalies.extend(detected)
-                except ValueError:
-                    # Skip detection for columns without sufficient historical observations
-                    pass
+                )
+
+                # Detector 2: Sustained median deviation
+                all_anomalies.extend(
+                    detect_sustained_drops(
+                        df=cleaned_df,
+                        metric_column=norm_metric,
+                        date_column=norm_date_col,
+                    )
+                )
+
+            except ValueError as err:
+                logger.warning(
+                    "Skipping anomaly detection for metric '%s': %s",
+                    norm_metric,
+                    err,
+                )
+
+        # 9. Remove duplicate metric/date events.
+        # Keep the event with the largest absolute percentage change.
+        combined: dict[tuple[str, Any], dict[str, Any]] = {}
+
+        for anomaly in all_anomalies:
+            key = (anomaly["metric_name"], anomaly["record_date"])
+            existing = combined.get(key)
+
+            if (
+                existing is None
+                or abs(anomaly["change_percent"] or 0)
+                > abs(existing["change_percent"] or 0)
+            ):
+                combined[key] = anomaly
+
+        unique_anomalies = list(combined.values())
+
+        # 10. Group anomalies into incidents
+        incidents = group_incidents(
+            unique_anomalies,
+            window_days=3,
+        )
 
         # 9. Atomically persist pipeline run through repository
         try:
@@ -276,7 +326,8 @@ async def upload_dataset(
                 status=DatasetStatus.completed,
                 profile=profile,
                 quality_issues=quality_issues,
-                anomalies=all_anomalies,
+                anomalies=unique_anomalies,
+                incidents=incidents,
                 save_metrics=False,  # strictly avoid saving full raw rows
             )
         except PersistenceError as err:
@@ -285,10 +336,79 @@ async def upload_dataset(
                 detail="Database persistence failed while recording pipeline outputs.",
             ) from err
 
+        # 11. Generate and persist one Gemini report per incident
+        reports = []
+
+        saved_incidents = (
+            db.query(Incident)
+            .filter(Incident.dataset_id == dataset.id)
+            .order_by(Incident.id)
+            .all()
+        )
+
+        for incident_data, saved_incident in zip(incidents, saved_incidents):
+            report = None
+
+            try:
+                report = create_incident_report(
+                    db=db,
+                    incident_id=saved_incident.id,
+                )
+
+                context = build_incident_context(incident_data)
+
+                analysis = await run_in_threadpool(
+                    analyze_incident,
+                    context,
+                )
+
+                report = update_incident_report(
+                    db=db,
+                    report_id=report.id,
+                    analysis=analysis,
+                    model_name=MODEL_NAME,
+                )
+
+            except Exception as err:
+                logger.exception(
+                    "Failed to generate report for incident %s",
+                    saved_incident.id,
+                )
+
+                if report is not None:
+                    try:
+                        report = update_incident_report(
+                            db=db,
+                            report_id=report.id,
+                            error_message=str(err),
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to mark report %s as failed",
+                            report.id,
+                        )
+
+            if report is not None:
+                reports.append(
+                    {
+                        "incident_id": saved_incident.id,
+                        "report_id": report.id,
+                        "status": report.status.value,
+                        "incident_title": report.incident_title,
+                        "executive_summary": report.executive_summary,
+                        "key_findings": report.key_findings or [],
+                        "possible_explanations": report.possible_explanations or [],
+                        "recommendations": report.recommendations_json or [],
+                        "model_name": report.model_name,
+                    }
+                )
+
         return DatasetUploadResponse(
             dataset=_build_dataset_response(db, dataset),
             quality_issue_count=len(quality_issues),
-            anomaly_count=len(all_anomalies),
+            anomaly_count=len(unique_anomalies),
+            incident_count=len(incidents),
+            reports=reports,
             message=f"Dataset '{filename}' successfully ingested and processed.",
         )
     finally:

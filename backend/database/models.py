@@ -1,7 +1,8 @@
 import enum
 from sqlalchemy import (
-    Column, Integer, String, Float, Date, DateTime, Text, Enum, ForeignKey
+    Column, Integer, String, Float, Date, DateTime, Text, Enum, ForeignKey, CheckConstraint
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from database.database import Base
@@ -27,6 +28,7 @@ class Direction(enum.Enum):
 
 class DetectionMethod(enum.Enum):
     zscore = "zscore"
+    median_deviation = "median_deviation"
 
 
 class ReportStatus(enum.Enum):
@@ -72,6 +74,51 @@ class Dataset(Base):
     anomalies = relationship("Anomaly", back_populates="dataset", cascade="all, delete-orphan")
     quality_issues = relationship("DataQualityIssue", back_populates="dataset", cascade="all, delete-orphan")
 
+    incidents = relationship(
+        "Incident",
+        back_populates="dataset",
+        cascade="all, delete-orphan",
+    )
+
+class Incident(Base):
+    __tablename__ = "incidents"
+
+    id = Column(Integer, primary_key=True)
+    dataset_id = Column(
+        Integer,
+        ForeignKey("datasets.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    start_date = Column(Date, nullable=False)
+    end_date = Column(Date, nullable=False)
+    anomaly_count = Column(Integer, nullable=False)
+
+    affected_metrics = Column(JSONB, nullable=False)
+    max_severity = Column(Enum(Severity), nullable=False)
+
+    overall_direction = Column(
+        String,
+        nullable=False,
+    )
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    dataset = relationship("Dataset", back_populates="incidents")
+    anomalies = relationship("Anomaly", back_populates="incident")
+    report = relationship(
+        "Report",
+        back_populates="incident",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "overall_direction IN ('decline', 'increase', 'mixed')",
+            name="ck_incidents_overall_direction",
+        ),
+    )
 
 class MetricValue(Base):
     __tablename__ = "metric_values"
@@ -107,8 +154,20 @@ class Anomaly(Base):
     correlated_with = Column(Integer, ForeignKey("anomalies.id"), nullable=True)
 
     dataset = relationship("Dataset", back_populates="anomalies")
-    report = relationship("Report", back_populates="anomaly", uselist=False, cascade="all, delete-orphan")
+    
     alerts = relationship("Alert", back_populates="anomaly", cascade="all, delete-orphan")
+
+    incident_id = Column(
+    Integer,
+        ForeignKey(
+            "incidents.id",
+            ondelete="SET NULL",
+            name="fk_anomalies_incident_id_incidents",
+        ),
+        nullable=True,
+    )
+
+    incident = relationship("Incident", back_populates="anomalies")
 
 
 class Report(Base):
@@ -121,8 +180,30 @@ class Report(Base):
     status = Column(Enum(ReportStatus), default=ReportStatus.pending)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
-    anomaly = relationship("Anomaly", back_populates="report")
+    
     alerts = relationship("Alert", back_populates="report", cascade="all, delete-orphan")
+
+    incident_id = Column(
+        Integer,
+        ForeignKey(
+            "incidents.id",
+            ondelete="CASCADE",
+            name="fk_reports_incident_id_incidents",
+        ),
+        unique=True,
+        nullable=True,
+    )
+
+    incident_title = Column(String, nullable=True)
+    executive_summary = Column(Text, nullable=True)
+
+    key_findings = Column(JSONB, nullable=True)
+    possible_explanations = Column(JSONB, nullable=True)
+    recommendations_json = Column(JSONB, nullable=True)
+
+    model_name = Column(String, nullable=True)
+
+    incident = relationship("Incident", back_populates="report")
 
 
 class Alert(Base):
