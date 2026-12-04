@@ -59,9 +59,13 @@ export default function FileAnomalyModal({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [isOpen, onClose])
 
-  if (!isOpen || !analysisData) return null
-
-  const { headers, rows, dateCol, cellAnomalies, flaggedRows, meta } = analysisData
+  const {
+    headers = [],
+    rows = [],
+    dateCol = '',
+    cellAnomalies = {},
+    flaggedRows = [],
+  } = analysisData || {}
 
   // Filter rows based on toggle
   const visibleRows = useMemo(() => {
@@ -69,6 +73,8 @@ export default function FileAnomalyModal({
     const flaggedIndices = new Set(flaggedRows.map((r) => r.rowIndex))
     return rows.filter((_, idx) => flaggedIndices.has(idx))
   }, [filterMode, rows, flaggedRows])
+
+  if (!isOpen || !analysisData) return null
 
   // Export current annotated CSV
   function handleExport() {
@@ -151,11 +157,10 @@ export default function FileAnomalyModal({
               <button
                 type="button"
                 onClick={() => setFilterMode('flagged')}
-                className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
-                  filterMode === 'flagged'
+                className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-all ${filterMode === 'flagged'
                     ? 'bg-red-500 text-white shadow-sm'
                     : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white'
-                }`}
+                  }`}
               >
                 <AlertCircle className="h-3 w-3" />
                 Only Anomalous Rows ({flaggedRows.length})
@@ -163,11 +168,10 @@ export default function FileAnomalyModal({
               <button
                 type="button"
                 onClick={() => setFilterMode('all')}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
-                  filterMode === 'all'
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-all ${filterMode === 'all'
                     ? 'bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-900'
                     : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white'
-                }`}
+                  }`}
               >
                 All Rows ({rows.length})
               </button>
@@ -240,11 +244,10 @@ export default function FileAnomalyModal({
                     return (
                       <th
                         key={h}
-                        className={`px-3.5 py-2.5 font-semibold transition-colors ${
-                          isFocus
+                        className={`px-3.5 py-2.5 font-semibold transition-colors ${isFocus
                             ? 'bg-blue-100/70 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300'
                             : ''
-                        }`}
+                          }`}
                       >
                         {h}
                       </th>
@@ -262,11 +265,10 @@ export default function FileAnomalyModal({
                   return (
                     <tr
                       key={actualRowIndex}
-                      className={`transition-colors ${
-                        isFlagged
+                      className={`transition-colors ${isFlagged
                           ? 'bg-red-50/70 hover:bg-red-100/70 dark:bg-red-950/25 dark:hover:bg-red-950/40'
                           : 'bg-white hover:bg-zinc-50 dark:bg-zinc-900 dark:hover:bg-zinc-800/40'
-                      }`}
+                        }`}
                     >
                       {/* Row Index */}
                       <td className="px-3 py-2 text-center text-zinc-400 dark:text-zinc-500">
@@ -293,23 +295,20 @@ export default function FileAnomalyModal({
                                   issue,
                                 })
                               }
-                              className={`cursor-pointer px-3.5 py-2 font-medium transition-all ${
-                                isCellSelected ? 'ring-2 ring-blue-600 ring-offset-1' : ''
-                              } ${
-                                isHigh
+                              className={`cursor-pointer px-3.5 py-2 font-medium transition-all ${isCellSelected ? 'ring-2 ring-blue-600 ring-offset-1' : ''
+                                } ${isHigh
                                   ? 'bg-red-200/80 text-red-900 hover:bg-red-300 dark:bg-red-900/60 dark:text-red-100 dark:hover:bg-red-900/80'
                                   : 'bg-amber-200/80 text-amber-900 hover:bg-amber-300 dark:bg-amber-900/50 dark:text-amber-100 dark:hover:bg-amber-900/70'
-                              }`}
+                                }`}
                               title={`Anomaly in ${h}: Click for details`}
                             >
                               <div className="flex items-center justify-between gap-1.5">
                                 <span>{row[h]}</span>
                                 <span
-                                  className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
-                                    isHigh
+                                  className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${isHigh
                                       ? 'bg-red-600 text-white dark:bg-red-500'
                                       : 'bg-amber-600 text-white dark:bg-amber-500'
-                                  }`}
+                                    }`}
                                 >
                                   {issue.change < 0 ? '▼' : '▲'} {issue.severity}
                                 </span>
@@ -321,11 +320,10 @@ export default function FileAnomalyModal({
                         return (
                           <td
                             key={h}
-                            className={`px-3.5 py-2 text-zinc-800 dark:text-zinc-200 ${
-                              selectedCol === h
+                            className={`px-3.5 py-2 text-zinc-800 dark:text-zinc-200 ${selectedCol === h
                                 ? 'bg-blue-50/30 dark:bg-blue-950/10 font-medium'
                                 : ''
-                            }`}
+                              }`}
                           >
                             {row[h]}
                           </td>
