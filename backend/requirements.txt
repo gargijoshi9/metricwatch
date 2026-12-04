@@ -9,3 +9,4 @@ python-dotenv
 pytest
 python-multipart
 httpx
+google-genai
