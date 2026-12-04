@@ -315,3 +315,238 @@ export function generateAISynthesis(results, flaggedRows, latestDate) {
     recommendations,
   };
 }
+
+function normalizeColumnName(name) {
+  return String(name ?? '').trim().toLowerCase().replace(/ /g, '_');
+}
+
+function normalizeDateKey(val) {
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const isoPrefix = s.match(/^(\d{4}-\d{2}-\d{2})[T\s]/);
+  if (isoPrefix) return isoPrefix[1];
+  const parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.toISOString().slice(0, 10);
+  }
+  return s;
+}
+
+/**
+ * Map backend upload response, persisted anomalies, and incident reports
+ * alongside parsed CSV rows/headers into the dashboard data structure.
+ */
+export function mapBackendAnalysisToDashboard({
+  headers = [],
+  rows = [],
+  uploadResponse,
+  anomalies = [],
+}) {
+  const dataset = uploadResponse?.dataset || {};
+  const reports = uploadResponse?.reports || [];
+
+  const dateCol = headers.find((h) => /date|time|day|timestamp/i.test(h)) || headers[0] || 'date';
+
+  // Map normalized backend metric_name -> original CSV header
+  const normToHeader = {};
+  headers.forEach((h) => {
+    normToHeader[normalizeColumnName(h)] = h;
+  });
+
+  // Identify numeric metric columns from CSV, plus any extra metric_name from backend anomalies
+  const metricColSet = new Set(
+    headers.filter((h) => h !== dateCol && rows.some((r) => !isNaN(parseFloat(r[h]))))
+  );
+  anomalies.forEach((a) => {
+    const matched = normToHeader[normalizeColumnName(a.metric_name)] || a.metric_name;
+    if (matched && matched !== dateCol) {
+      metricColSet.add(matched);
+    }
+  });
+  const metricCols = Array.from(metricColSet);
+
+  // Build row date index lookup for cell matching in FileAnomalyModal
+  const dateToRowIndices = {};
+  rows.forEach((row, rIdx) => {
+    const rawKey = String(row[dateCol] ?? '').trim();
+    const normKey = normalizeDateKey(rawKey);
+    if (rawKey) {
+      dateToRowIndices[rawKey] = dateToRowIndices[rawKey] || [];
+      dateToRowIndices[rawKey].push(rIdx);
+    }
+    if (normKey && normKey !== rawKey) {
+      dateToRowIndices[normKey] = dateToRowIndices[normKey] || [];
+      dateToRowIndices[normKey].push(rIdx);
+    }
+  });
+
+  const cellAnomalies = {};
+  const flaggedMap = new Map(); // rowIndex -> { rowIndex, date, issues, maxSeverity }
+  const severityRank = { high: 3, medium: 2, low: 1 };
+
+  anomalies.forEach((a) => {
+    const col = normToHeader[normalizeColumnName(a.metric_name)] || a.metric_name;
+    const recordDate = String(a.record_date ?? '').trim();
+    const matchedIndices =
+      dateToRowIndices[recordDate] || dateToRowIndices[normalizeDateKey(recordDate)] || [];
+
+    const severity = (a.severity || 'medium').toLowerCase();
+    const change = a.change_percent != null ? Number(a.change_percent) : 0;
+    const zScore = a.z_score != null ? Number(Number(a.z_score).toFixed(2)) : 0;
+    const actualVal = a.actual_value ?? 0;
+
+    matchedIndices.forEach((rIdx) => {
+      const issue = {
+        id: a.id,
+        rowIndex: rIdx,
+        date: rows[rIdx]?.[dateCol] || recordDate,
+        column: col,
+        metric: formatMetricName(col),
+        value: actualVal,
+        formattedValue: formatValue(col, actualVal),
+        baseline: a.baseline_value,
+        formattedBaseline: a.baseline_value != null ? formatValue(col, a.baseline_value) : '—',
+        change,
+        zScore,
+        severity,
+        explanation: a.short_explanation || 'Anomaly detected by backend.',
+      };
+
+      cellAnomalies[`${rIdx}_${col}`] = issue;
+
+      if (!flaggedMap.has(rIdx)) {
+        flaggedMap.set(rIdx, {
+          rowIndex: rIdx,
+          date: issue.date,
+          issues: [],
+          maxSeverity: severity,
+        });
+      }
+      const entry = flaggedMap.get(rIdx);
+      entry.issues.push(issue);
+      if ((severityRank[severity] || 0) > (severityRank[entry.maxSeverity] || 0)) {
+        entry.maxSeverity = severity;
+      }
+    });
+  });
+
+  const flaggedRows = Array.from(flaggedMap.values()).sort((a, b) => a.rowIndex - b.rowIndex);
+
+  // Group backend anomalies by normalized metric_name for KPIs and ResultsTable
+  const anomaliesByNormMetric = {};
+  anomalies.forEach((a) => {
+    const key = normalizeColumnName(a.metric_name);
+    anomaliesByNormMetric[key] = anomaliesByNormMetric[key] || [];
+    anomaliesByNormMetric[key].push(a);
+  });
+
+  const latestRow = rows.length > 0 ? rows[rows.length - 1] : null;
+  const latestDate = latestRow ? latestRow[dateCol] : '';
+
+  const results = metricCols.map((col) => {
+    const normCol = normalizeColumnName(col);
+    const colAnomalies = anomaliesByNormMetric[normCol] || [];
+    const sparkline = rows.map((r) => parseFloat(r[col])).filter((v) => !isNaN(v));
+    const latestVal = latestRow && !isNaN(parseFloat(latestRow[col])) ? parseFloat(latestRow[col]) : 0;
+
+    if (colAnomalies.length > 0) {
+      // Pick the highest-severity (then largest |change_percent|) anomaly for this metric
+      const rep = [...colAnomalies].sort((a, b) => {
+        const sDiff = (severityRank[b.severity] || 0) - (severityRank[a.severity] || 0);
+        if (sDiff !== 0) return sDiff;
+        return Math.abs(b.change_percent ?? 0) - Math.abs(a.change_percent ?? 0);
+      })[0];
+
+      const changeVal = rep.change_percent != null ? Number(Number(rep.change_percent).toFixed(1)) : 0;
+      const actualVal = rep.actual_value ?? latestVal;
+
+      return {
+        key: col,
+        metric: formatMetricName(col),
+        value: formatValue(col, actualVal),
+        rawVal: actualVal,
+        baseline: rep.baseline_value != null ? formatValue(col, rep.baseline_value) : '—',
+        rawBaseline: rep.baseline_value,
+        change: changeVal,
+        zScore: rep.z_score != null ? Number(Number(rep.z_score).toFixed(2)) : 0,
+        severity: (rep.severity || 'medium').toLowerCase(),
+        explanation:
+          rep.short_explanation ||
+          `${colAnomalies.length} anomal${colAnomalies.length === 1 ? 'y' : 'ies'} detected (latest on ${rep.record_date}).`,
+        sparkline,
+      };
+    }
+
+    return {
+      key: col,
+      metric: formatMetricName(col),
+      value: formatValue(col, latestVal),
+      rawVal: latestVal,
+      baseline: '—',
+      rawBaseline: null,
+      change: 0,
+      zScore: 0,
+      severity: 'low',
+      explanation: 'Within expected baseline (no anomalies detected).',
+      sparkline,
+    };
+  });
+
+  results.sort((a, b) => {
+    const sDiff = (severityRank[b.severity] || 0) - (severityRank[a.severity] || 0);
+    return sDiff !== 0 ? sDiff : Math.abs(b.change) - Math.abs(a.change);
+  });
+
+  const generatedAt = dataset.uploaded_at
+    ? new Date(dataset.uploaded_at).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      })
+    : latestDate || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+
+  const primaryReport = reports[0] || null;
+  const signals = results.slice(0, 4).map((r) => ({
+    metric: r.metric,
+    direction: r.change < -3 ? 'down' : r.change > 3 ? 'up' : 'flat',
+    change: r.change,
+    severity: r.severity,
+  }));
+
+  const summary = {
+    generatedAt,
+    narrative:
+      primaryReport?.executive_summary ||
+      (anomalies.length > 0
+        ? `Detected ${anomalies.length} anomal${anomalies.length === 1 ? 'y' : 'ies'} across ${metricCols.length} tracked metrics.`
+        : 'All tracked metrics are within expected statistical baselines.'),
+    signals,
+    recommendations: primaryReport?.recommendations || [],
+  };
+
+  return {
+    headers,
+    dateCol,
+    metricCols,
+    rows,
+    flaggedRows,
+    cellAnomalies,
+    results,
+    summary,
+    reports,
+    meta: {
+      totalRows: dataset.row_count ?? rows.length,
+      totalColumns: dataset.column_count ?? headers.length,
+      metricsCount: metricCols.length,
+      anomaliesCount: uploadResponse?.anomaly_count ?? anomalies.length,
+      flaggedRowsCount: flaggedRows.length,
+      latestDate,
+      backendDatasetId: dataset.id,
+      persistedInDb: true,
+      databaseStatus: dataset.status || 'completed',
+      backendQualityIssueCount: uploadResponse?.quality_issue_count ?? dataset.quality_issue_count ?? 0,
+      incidentCount: uploadResponse?.incident_count ?? reports.length,
+    },
+  };
+}

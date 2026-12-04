@@ -33,6 +33,7 @@ export default function UploadPage({
   fileMeta,
   status,
   analysisProgress,
+  uploadError = '',
   onFileSelect,
   onFileClear,
   onAnalyze,
@@ -45,11 +46,16 @@ export default function UploadPage({
   const [error, setError] = useState('')
 
   const isAnalyzing = status === 'analyzing'
+  const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 
   function handleFile(candidate) {
     if (!candidate) return
-    if (!candidate.name.match(/\.(csv|xlsx|txt)$/i)) {
-      setError('Please upload a valid .csv or .xlsx file.')
+    if (!candidate.name.match(/\.csv$/i)) {
+      setError('Please upload a valid .csv file.')
+      return
+    }
+    if (candidate.size > MAX_FILE_SIZE_BYTES) {
+      setError('File size exceeds the 10 MB maximum limit.')
       return
     }
     setError('')
@@ -82,7 +88,7 @@ export default function UploadPage({
         <input
           ref={inputRef}
           type="file"
-          accept=".csv,.xlsx,.txt"
+          accept=".csv"
           className="hidden"
           onChange={(e) => {
             handleFile(e.target.files?.[0])
@@ -152,10 +158,10 @@ export default function UploadPage({
             <div className="rounded-lg border border-zinc-200/80 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
               <div className="flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 <Sliders className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                <span>Detection Sensitivity</span>
+                <span>Sample Preview Sensitivity</span>
               </div>
               <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                Controls the statistical threshold (Z-score) used to flag anomalous metric movements.
+                Applies to built-in sample data preview. Live backend uploads use the server&apos;s standard rolling baseline thresholds.
               </p>
 
               <div className="mt-3 grid grid-cols-3 gap-2">
@@ -250,7 +256,7 @@ export default function UploadPage({
                 <span className="text-blue-600 dark:text-blue-400">browse files</span>
               </h3>
               <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                Supports CSV or XLSX up to 25MB with date &amp; metric columns.
+                Supports CSV up to 10MB with date &amp; metric columns.
               </p>
             </div>
 
@@ -282,10 +288,10 @@ export default function UploadPage({
           </div>
         )}
 
-        {error && (
+        {(error || uploadError) && (
           <div className="mt-4 flex items-center gap-2 rounded-lg bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
             <AlertCircle className="h-4 w-4 shrink-0" />
-            <span>{error}</span>
+            <span>{error || uploadError}</span>
           </div>
         )}
       </section>

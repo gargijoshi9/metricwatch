@@ -14,16 +14,11 @@ import LandingPage from './components/LandingPage'
 import UploadPage from './components/UploadPage'
 import ResultsDashboard from './components/ResultsDashboard'
 import FileAnomalyModal from './components/FileAnomalyModal'
-import { history as mockHistory } from './data/mockData'
 import {
   SAMPLE_CSV_RAW,
   analyzeData,
   parseCSV,
-  formatMetricName,
-  formatValue,
-  generateCellExplanation,
-  generateMetricExplanation,
-  generateAISynthesis,
+  mapBackendAnalysisToDashboard,
 } from './utils/csvAnalyzer'
 import {
   checkHealth,
@@ -65,7 +60,8 @@ export default function App() {
   })
   const [fileName, setFileName] = useState('sample_business_data.csv')
   const [backendStatus, setBackendStatus] = useState('checking') // 'connected' | 'offline' | 'checking'
-  const [historyList, setHistoryList] = useState(mockHistory)
+  const [uploadError, setUploadError] = useState('')
+  const [historyList, setHistoryList] = useState([])
 
   // Modal inspection state
   const [isModalOpen, setIsModalOpen] = useState(false)
@@ -83,7 +79,7 @@ export default function App() {
           // Fetch real past datasets from PostgreSQL backend
           try {
             const datasetsRes = await listDatasets(0, 10)
-            if (datasetsRes && datasetsRes.items && datasetsRes.items.length > 0) {
+            if (datasetsRes && Array.isArray(datasetsRes.items)) {
               const liveHistory = datasetsRes.items.map((d) => ({
                 id: `db-${d.id}`,
                 datasetId: d.id,
@@ -156,6 +152,7 @@ export default function App() {
     setFile(selectedFile)
     setFileName(selectedFile.name)
     setAnalysisStatus('idle')
+    setUploadError('')
 
     const reader = new FileReader()
     reader.onload = (e) => {
@@ -181,86 +178,103 @@ export default function App() {
     setFileContent('')
     setFileMeta(null)
     setAnalysisStatus('idle')
+    setUploadError('')
   }
 
-  // Action: Trigger Analysis with live FastAPI Backend & fallback
+  // Action: Trigger Analysis with live FastAPI Backend
   async function handleRunAnalysis() {
     if (!fileContent && !file) {
       handleLoadSampleData()
       return
     }
 
+    setUploadError('')
     setAnalysisStatus('analyzing')
     setAnalysisProgress({ step: 0, percent: 20 })
 
-    const activeFile = file || new File([new Blob([fileContent], { type: 'text/csv' })], fileName || 'uploaded.csv', { type: 'text/csv' })
+    const activeFile =
+      file ||
+      new File([new Blob([fileContent], { type: 'text/csv' })], fileName || 'uploaded.csv', {
+        type: 'text/csv',
+      })
 
-    // Step 1: Start uploading to backend
     setAnalysisProgress({ step: 1, percent: 45 })
 
-    let backendResult = null
+    let uploadResp
     let backendAnomalies = []
-    let backendSuccess = false
 
     try {
-      const uploadResp = await uploadDataset(activeFile)
-      backendResult = uploadResp
-      backendSuccess = true
+      uploadResp = await uploadDataset(activeFile)
       setBackendStatus('connected')
+    } catch (uploadErr) {
+      console.error('Backend dataset upload failed:', uploadErr)
+      setUploadError(uploadErr?.message || 'Dataset upload failed. Please check the file and backend connection.')
+      setAnalysisStatus('idle')
+      setAnalysisProgress({ step: 0, percent: 0 })
+      return
+    }
 
-      setAnalysisProgress({ step: 2, percent: 75 })
+    if (!uploadResp?.dataset?.id) {
+      console.error('Invalid upload response: missing dataset.id', uploadResp)
+      setUploadError('Dataset upload succeeded, but the server returned an invalid response (missing dataset ID).')
+      setAnalysisStatus('idle')
+      setAnalysisProgress({ step: 0, percent: 0 })
+      return
+    }
 
-      // Fetch persisted anomaly records from the backend database
-      if (uploadResp.dataset?.id) {
-        try {
-          const anomResp = await getDatasetAnomalies(uploadResp.dataset.id, { limit: 100 })
-          backendAnomalies = anomResp.items || []
-        } catch (fetchErr) {
-          console.warn('Could not fetch anomalies list from backend:', fetchErr)
-        }
-      }
-    } catch (apiErr) {
-      console.warn('Backend API upload failed or unreachable, using client analyzer:', apiErr)
-      setBackendStatus('offline')
+    setAnalysisProgress({ step: 2, percent: 75 })
+
+    try {
+      const anomResp = await getDatasetAnomalies(uploadResp.dataset.id, { limit: 100 })
+      backendAnomalies = anomResp?.items || []
+    } catch (fetchErr) {
+      console.error('Failed to retrieve persisted anomalies after upload:', fetchErr)
+      setUploadError(
+        `Dataset '${uploadResp.dataset.filename || fileName}' (ID #${uploadResp.dataset.id}) was uploaded, but its anomaly results could not be retrieved: ${fetchErr?.message || 'Unknown error'}.`
+      )
+      setAnalysisStatus('idle')
+      setAnalysisProgress({ step: 0, percent: 0 })
+      return
     }
 
     setAnalysisProgress({ step: 3, percent: 90 })
 
-    // Compute client-side inspection metrics (or augment backend response)
     try {
-      const rawToParse = fileContent || SAMPLE_CSV_RAW
+      const rawToParse = fileContent || (await activeFile.text())
       const { headers, rows } = parseCSV(rawToParse)
-      const analyzed = analyzeData(rows, headers, sensitivity)
+      const mapped = mapBackendAnalysisToDashboard({
+        headers,
+        rows,
+        uploadResponse: uploadResp,
+        anomalies: backendAnomalies,
+      })
 
-      // If backend detected anomalies, merge backend IDs and server attributes
-      if (backendSuccess && backendResult) {
-        analyzed.meta.backendDatasetId = backendResult.dataset?.id
-        analyzed.meta.persistedInDb = true
-        analyzed.meta.databaseStatus = backendResult.dataset?.status || 'completed'
-        analyzed.meta.backendQualityIssueCount = backendResult.quality_issue_count
+      setHistoryList((prev) => [
+        {
+          id: `db-${uploadResp.dataset.id}`,
+          datasetId: uploadResp.dataset.id,
+          file: uploadResp.dataset.filename,
+          date: new Date().toLocaleDateString('en-US', {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+          }),
+          results: mapped.results,
+        },
+        ...prev,
+      ])
 
-        // Update past snapshots list with the new run
-        setHistoryList((prev) => [
-          {
-            id: `db-${backendResult.dataset.id}`,
-            datasetId: backendResult.dataset.id,
-            file: backendResult.dataset.filename,
-            date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
-            results: analyzed.results,
-          },
-          ...prev,
-        ])
-      }
-
-      setAnalysisData(analyzed)
+      setAnalysisData(mapped)
       setAnalysisProgress({ step: 3, percent: 100 })
       setAnalysisStatus('done')
       setTimeout(() => {
         setCurrentPage('results')
       }, 300)
     } catch (err) {
-      console.error('Analysis error:', err)
+      console.error('Error mapping backend analysis:', err)
+      setUploadError(err?.message || 'Failed to parse uploaded CSV for display.')
       setAnalysisStatus('idle')
+      setAnalysisProgress({ step: 0, percent: 0 })
     }
   }
 
@@ -429,6 +443,7 @@ export default function App() {
             fileMeta={fileMeta}
             status={analysisStatus}
             analysisProgress={analysisProgress}
+            uploadError={uploadError}
             onFileSelect={handleFileSelect}
             onFileClear={handleFileClear}
             onAnalyze={handleRunAnalysis}

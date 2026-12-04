@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle,
+  Database,
   Eye,
   FileSpreadsheet,
 } from 'lucide-react'
@@ -67,6 +68,11 @@ export default function ResultsDashboard({
             </div>
             <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
               Audit Date: <span className="font-medium text-zinc-700 dark:text-zinc-300">{summary.generatedAt}</span> · {meta?.totalRows || 0} rows analyzed · {meta?.metricsCount || results.length} business metrics tracked
+              {meta?.persistedInDb && (
+                <>
+                  {' '}· {meta?.anomaliesCount ?? 0} anomalies · {meta?.incidentCount ?? 0} incidents · {meta?.backendQualityIssueCount ?? 0} quality issues
+                </>
+              )}
             </p>
           </div>
         </div>
@@ -93,7 +99,7 @@ export default function ResultsDashboard({
       </div>
 
       {/* AI Root-Cause Diagnostic Card */}
-      <AIResponseCard summary={summary} onInspectFile={onInspectFile} />
+      <AIResponseCard summary={summary} reports={analysisData.reports} onInspectFile={onInspectFile} />
 
       {/* KPI Cards */}
       <div>
